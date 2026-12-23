@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
@@ -263,17 +264,24 @@ class BuyOrders(SapSink):
 class UpdateBuyOrders(SapSink):
     name = "UpdateBuyOrders"
     endpoint = "PurchaseOrders"
+    # DocEntry is only unique per document type, so the import prefix picks the endpoint.
+    endpoints = {"PO": "PurchaseOrders", "PI": "PurchaseInvoices"}
 
     def preprocess_record(self, record, context):
+        remote_id = record.get("remoteId")
+        match = re.fullmatch(r"(PO|PI)_([0-9]+)", remote_id) if isinstance(remote_id, str) else None
+        if match is None or int(match.group(2)) == 0:
+            raise ValueError("remoteId must be PO_<DocEntry> or PI_<DocEntry>")
         return {
             "U_OPT_PO_HeaderID": _text(record.get("id"), "id", allow_integer=True),
-            "remoteId": BuyOrders._entry(record.get("remoteId")),
+            "remoteId": f"{match.group(1)}_{int(match.group(2))}",
         }
 
     def upsert_record(self, record, context):
+        prefix, entry = record["remoteId"].split("_")
         response = self.request_api(
             "PATCH",
-            endpoint=f"PurchaseOrders({record['remoteId']})",
+            endpoint=f"{self.endpoints[prefix]}({entry})",
             request_data={"U_OPT_PO_HeaderID": record["U_OPT_PO_HeaderID"]},
         )
         if response.content:

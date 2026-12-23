@@ -141,12 +141,20 @@ weekend-shift configuration are not supported.
 ### Exporting Optiply buy-order IDs to SAP
 
 `UpdateBuyOrders` is a separate Singer stream with `id` (Optiply buy-order ID)
-and `remoteId` (SAP purchase-order `DocEntry`, a positive integer or numeric string).
-It sends `PATCH PurchaseOrders(<DocEntry>)` with only `U_OPT_PO_HeaderID` set to
-the Optiply ID. It never creates orders, writes lines, performs lookups, or tries
-the purchase-invoice endpoint. Prefixed IDs and `DocEntry|DocNum` composites are
-not valid target inputs; the ETL preserves IDs unchanged and the import owns
-their correctness.
+and `remoteId` (the prefixed SAP document ID created by the import). The prefix
+selects the SAP document type:
+
+| `remoteId` | Request |
+| --- | --- |
+| `PO_<DocEntry>` | `PATCH PurchaseOrders(<DocEntry>)` |
+| `PI_<DocEntry>` | `PATCH PurchaseInvoices(<DocEntry>)` |
+
+The body contains only `U_OPT_PO_HeaderID`, set to the Optiply ID. The sink never
+creates documents, writes lines, performs lookups, or tries the other endpoint.
+Bare `DocEntry` values are rejected because a purchase order and an invoice can
+share the same number. Unknown prefixes and `DocEntry|DocNum` composites are also
+rejected. The ETL must pass the import's IDs through unchanged. The SAP user needs
+update rights on both document types.
 
 Missing or malformed identifiers fail the job before a SAP request. The sink
 accepts successful 2xx responses, including 202 Accepted and empty 204 responses,
