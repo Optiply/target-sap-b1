@@ -45,8 +45,8 @@ def singer_input(records, stream=STREAM):
 @pytest.fixture
 def workdir(tmp_path, monkeypatch):
     run = tmp_path / "run"
-    run.mkdir()
-    (tmp_path / ".secrets").mkdir()
+    run.mkdir(exist_ok=True)
+    (tmp_path / ".secrets").mkdir(exist_ok=True)
     monkeypatch.chdir(run)
     monkeypatch.delenv("JOB_ID", raising=False)
     monkeypatch.delenv("STREAMING_JOB", raising=False)
@@ -67,7 +67,7 @@ def harness(workdir, monkeypatch):
             assert method.upper() == "POST"
             status, body = 200, {"SessionId": "synthetic-session", "SessionTimeout": 30}
         else:
-            assert method.upper() == "PATCH" and endpoint.startswith("PurchaseOrders(")
+            assert method.upper() == "PATCH" and endpoint.startswith(("PurchaseOrders(", "PurchaseInvoices("))
             assert kwargs["headers"]["Cookie"] == "B1SESSION=synthetic-session"
             assert kwargs["timeout"] == (5, 30)
             assert kwargs["allow_redirects"] is False
@@ -98,15 +98,19 @@ def harness(workdir, monkeypatch):
     return state
 
 
-@pytest.mark.parametrize("remote_id", [5001, "0005001"])
-def test_header_only_patch_accepts_204_and_warm_replay_skips_it(harness, remote_id):
+@pytest.mark.parametrize("remote_id,endpoint,saved_id", [
+    ("PO_5001", "PurchaseOrders(5001)", "PO_5001"),
+    ("PI_5001", "PurchaseInvoices(5001)", "PI_5001"),
+    ("PO_0005001", "PurchaseOrders(5001)", "PO_5001"),
+])
+def test_header_only_patch_accepts_204_and_warm_replay_skips_it(harness, remote_id, endpoint, saved_id):
     record = {"id": "41", "remoteId": remote_id, "DocumentLines": [{"untrusted": True}]}
     result = harness.run([record])
-    assert [(method, endpoint, kwargs["json"]) for method, endpoint, kwargs in harness.patches()] == [
-        ("PATCH", "PurchaseOrders(5001)", {"U_OPT_PO_HeaderID": "41"}),
+    assert [(method, path, kwargs["json"]) for method, path, kwargs in harness.patches()] == [
+        ("PATCH", endpoint, {"U_OPT_PO_HeaderID": "41"}),
     ]
     assert set(result["bookmarks"]) == {STREAM}
-    assert result["bookmarks"][STREAM][0]["id"] == 5001
+    assert result["bookmarks"][STREAM][0]["id"] == saved_id
     assert result["bookmarks"][STREAM][0]["externalId"] == "41"
     assert result["bookmarks"][STREAM][0]["success"] is True
     assert result["summary"][STREAM]["updated"] == 1
@@ -119,19 +123,37 @@ def test_header_only_patch_accepts_204_and_warm_replay_skips_it(harness, remote_
     ("id", None), ("id", ""), ("id", True), ("id", " 41"),
     ("remoteId", None), ("remoteId", ""), ("remoteId", 0), ("remoteId", -1),
     ("remoteId", True), ("remoteId", 1.5), ("remoteId", "5001|6001"),
-    ("remoteId", "PO_5001"), ("remoteId", "PI_5001"), ("remoteId", "1)/Orders(2"),
+    ("remoteId", 5001), ("remoteId", "5001"), ("remoteId", "PO_"), ("remoteId", "PI_0"),
+    ("remoteId", "SO_5001"), ("remoteId", "po_5001"), ("remoteId", "PO5001"), ("remoteId", " PO_5001"),
+    ("remoteId", "PO_5001\n"), ("remoteId", "PO_PI_5001"), ("remoteId", "PO_5001_0"), ("remoteId", "PO_1)/Orders(2"),
 ])
 def test_bad_identifiers_fail_before_any_sap_call(harness, field, value, capsys):
-    record = {"id": "41", "remoteId": "5001", field: value}
+    record = {"id": "41", "remoteId": "PO_5001", field: value}
     with pytest.raises((FatalAPIError, ValueError)):
         harness.run([record])
     assert not harness.calls
     assert capsys.readouterr().out == ""
 
 
+def test_order_and_invoice_with_same_doc_entry_patch_their_own_document(harness):
+    result = harness.run([{"id": "41", "remoteId": "PO_5001"}, {"id": "42", "remoteId": "PI_5001"}])
+    assert [(endpoint, kwargs["json"]) for _, endpoint, kwargs in harness.patches()] == [
+        ("PurchaseOrders(5001)", {"U_OPT_PO_HeaderID": "41"}),
+        ("PurchaseInvoices(5001)", {"U_OPT_PO_HeaderID": "42"}),
+    ]
+    assert [row["id"] for row in result["bookmarks"][STREAM]] == ["PO_5001", "PI_5001"]
+
+
+def test_missing_invoice_fails_without_trying_the_purchase_order(harness):
+    harness.replies.append((404, {"error": {"code": -1}}))
+    with pytest.raises(FatalAPIError):
+        harness.run([{"id": "42", "remoteId": "PI_5001"}])
+    assert [endpoint for _, endpoint, _ in harness.patches()] == ["PurchaseInvoices(5001)"]
+
+
 @pytest.mark.parametrize("missing", ["id", "remoteId"])
 def test_absent_identifier_fails_before_any_sap_call(harness, missing, capsys):
-    record = {"id": "41", "remoteId": "5001"}
+    record = {"id": "41", "remoteId": "PO_5001"}
     del record[missing]
     with pytest.raises((FatalAPIError, ValueError)):
         harness.run([record])
@@ -148,7 +170,7 @@ def test_absent_identifier_fails_before_any_sap_call(harness, missing, capsys):
     requests.exceptions.ConnectionError("synthetic lost response"),
 ])
 def test_failure_is_not_retried_or_acknowledged_and_can_resume(harness, reply, capsys):
-    record = {"id": "41", "remoteId": "5001"}
+    record = {"id": "41", "remoteId": "PO_5001"}
     harness.replies.append(reply)
     with pytest.raises(FatalAPIError):
         harness.run([record])
@@ -168,17 +190,17 @@ def test_failure_is_not_retried_or_acknowledged_and_can_resume(harness, reply, c
 ])
 def test_successful_response_is_accepted_without_polling(harness, reply):
     harness.replies.append(reply)
-    result = harness.run([{"id": "41", "remoteId": "5001"}])
+    result = harness.run([{"id": "41", "remoteId": "PO_5001"}])
     assert result["bookmarks"][STREAM][0]["success"] is True
 
 
 def test_mixed_failure_keeps_success_without_ack_and_retries_only_failed_record(harness, capsys):
-    first = {"id": "41", "remoteId": "5001"}
+    first = {"id": "41", "remoteId": "PO_5001"}
     second = {"id": "42", "remoteId": None}
     with pytest.raises(FatalAPIError):
         harness.run([first, second])
     assert capsys.readouterr().out == ""
-    second["remoteId"] = "5002"
+    second["remoteId"] = "PO_5002"
     result = harness.run([first, second])
     assert [endpoint for _, endpoint, _ in harness.patches()] == ["PurchaseOrders(5001)", "PurchaseOrders(5002)"]
     assert [(row["externalId"], row["success"]) for row in result["bookmarks"][STREAM]] == [("41", True), ("42", True)]
@@ -190,13 +212,13 @@ def test_buy_orders_and_id_exports_keep_separate_bookmarks_for_same_source_id(ha
         {"line_id": "51", "sku": "SKU", "quantity": 1, "sub_total_price": 5},
     ]}
     monkeypatch.setattr(BuyOrders, "upsert_record", lambda self, record, context: (6001, True, {}))
-    inputs = [singer_input([normal], "BuyOrders"), singer_input([{"id": "41", "remoteId": "5001"}])]
+    inputs = [singer_input([normal], "BuyOrders"), singer_input([{"id": "41", "remoteId": "PO_5001"}])]
     if patch_first:
         inputs.reverse()
     result = harness.run(text="".join(inputs))
     assert set(result["bookmarks"]) == {"BuyOrders", STREAM}
     assert result["bookmarks"]["BuyOrders"][0]["id"] == 6001
-    assert result["bookmarks"][STREAM][0]["id"] == 5001
+    assert result["bookmarks"][STREAM][0]["id"] == "PO_5001"
     assert result["bookmarks"]["BuyOrders"][0]["externalId"] == result["bookmarks"][STREAM][0]["externalId"] == "41"
     assert len(harness.patches()) == 1
     rerun = harness.run(text="".join(inputs))
@@ -205,7 +227,7 @@ def test_buy_orders_and_id_exports_keep_separate_bookmarks_for_same_source_id(ha
 
 
 def test_initializing_buy_orders_preserves_failed_id_export_until_replayed(harness, monkeypatch, capsys):
-    patch = {"id": "41", "remoteId": "5001"}
+    patch = {"id": "41", "remoteId": "PO_5001"}
     harness.replies.append((400, {"error": {"code": -1}}))
     with pytest.raises(FatalAPIError):
         harness.run([patch])
@@ -228,14 +250,14 @@ def test_patch_identity_does_not_hydrate_ids_from_any_sdk_snapshot(harness, monk
         def reject_snapshot(*args, **kwargs):
             raise AssertionError("ID export must use payload remoteId, not an SDK snapshot")
         monkeypatch.setattr(target, "read_snapshot", reject_snapshot)
-    harness.run([{"id": "41", "remoteId": "5001"}], before=no_snapshot)
+    harness.run([{"id": "41", "remoteId": "PO_5001"}], before=no_snapshot)
     assert harness.patches()[0][1] == "PurchaseOrders(5001)"
 
 
 @pytest.mark.parametrize("stream", ["ExportOptiplyBOID", "patchBuyOrder", "boExportOptiplyId", "Products"])
 def test_unknown_or_previous_stream_name_is_rejected(harness, stream, capsys):
     with pytest.raises(FatalAPIError):
-        harness.run([{"id": "41", "remoteId": "5001"}], stream=stream)
+        harness.run([{"id": "41", "remoteId": "PO_5001"}], stream=stream)
     assert not harness.calls
     assert capsys.readouterr().out == ""
 
@@ -308,7 +330,7 @@ def https_sap(workdir, tmp_path, monkeypatch):
     def run():
         return subprocess.run([
             str(Path(sys.executable).with_name("target-sap-b1")), "--config", str(config_path),
-        ], input=singer_input([{"id": "41", "remoteId": "5001"}]), text=True,
+        ], input=singer_input([{"id": "41", "remoteId": "PO_5001"}]), text=True,
             capture_output=True, cwd=workdir, env=os.environ.copy(), timeout=30)
 
     state.run = run
@@ -323,7 +345,7 @@ def https_sap(workdir, tmp_path, monkeypatch):
 def test_real_singer_cli_header_patch_and_warm_and_cold_replay(https_sap):
     first = https_sap.run()
     assert first.returncode == 0, first.stderr
-    assert json.loads(first.stdout)["bookmarks"][STREAM][0]["id"] == 5001
+    assert json.loads(first.stdout)["bookmarks"][STREAM][0]["id"] == "PO_5001"
     assert https_sap.header == {"U_OPT_PO_HeaderID": "41"}
     assert https_sap.run().returncode == 0
     assert len([call for call in https_sap.calls if call[0] == "PATCH"]) == 1
